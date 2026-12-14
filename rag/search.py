@@ -46,6 +46,35 @@ def is_current(chunk: Chunk) -> bool:
     return chunk.meta.get("status") != "superseded"
 
 
+def _comparison_evidence(index: Index, query: str) -> list[int]:
+    """Return one range-evidence chunk per electric model for comparison questions."""
+    normalized = query.lower()
+    compares = any(word in normalized for word in ("יותר", "ובכמה", "לעומת", "השווה"))
+    asks_range = "טווח" in normalized or "נסיעה" in normalized
+    asks_electric = "חשמלי" in normalized or "חשמלית" in normalized
+    if not (compares and asks_range and asks_electric):
+        return []
+
+    model_ids = sorted({
+        str(chunk.meta["model"])
+        for chunk in index.chunks
+        if chunk.meta.get("type") == "model"
+        and chunk.meta.get("model")
+        and "חשמלי" in chunk.text
+        and is_current(chunk)
+    })
+
+    evidence = []
+    for model_id in model_ids:
+        matches = [
+            i for i, chunk in enumerate(index.chunks)
+            if chunk.meta.get("model") == model_id and "טווח נסיעה" in chunk.text
+        ]
+        if matches:
+            evidence.append(matches[0])
+    return evidence
+
+
 def search(index: Index, query: str, mode: str = "vector", top_k: int = 5,
            current_only: bool = False) -> list[Chunk]:
     if mode == "vector":
@@ -56,4 +85,9 @@ def search(index: Index, query: str, mode: str = "vector", top_k: int = 5,
         raise ValueError(f"unknown mode: {mode}")
     if current_only:
         ranked = [i for i in ranked if is_current(index.chunks[i])]
+        # A comparative answer needs evidence for every model, not just the
+        # single document that happens to rank highest for the whole question.
+        if mode == "hybrid":
+            evidence = _comparison_evidence(index, query)
+            ranked = evidence + [i for i in ranked if i not in evidence]
     return [index.chunks[i] for i in ranked[:top_k]]

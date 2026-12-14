@@ -10,6 +10,8 @@ MODEL = "claude-haiku-5-5"
 SYSTEM = """אתה עונה על שאלות של לקוחות חברת הרכב "אופק רכב".
 ענה רק על סמך הקטעים שבתוך <chunk>. אל תשתמש בידע כללי.
 לכל טענה בתשובה, הוסף ציטוט: מזהה הקטע וציטוט מדויק מתוכו, מילה במילה.
+בחר ציטוט רציף שמכיל במפורש את הנתון ואת שם העצם או המזהה שעליו נשאלת. אל תקצר ציטוט כך שיאבד פרט מזהה; למשל, אם נשאלת על "צינור נוזל הקירור", הציטוט חייב לכלול את המילים האלה ולא רק "הצינור".
+בשאלה שמשווה בין כמה דגמים, צטט נתון מפורש מכל אחד מהדגמים לפני הסקת ההשוואה. אם אחד הנתונים אינו מופיע בקטעים, ציין שאין מספיק מידע.
 אם הקטעים לא מספיקים כדי לענות, החזר insufficient_context=true, בלי ציטוטים.
 ענה בעברית, במשפטים קצרים."""
 
@@ -46,12 +48,48 @@ def ask(question: str, chunks: list[Chunk], client=None, defend: bool = False) -
         messages=[{"role": "user", "content": f"{build_context(chunks, defend)}\n\nשאלה: {question}"}],
         output_format=Answer,
     )
-    return response.parsed_output, response.usage
+    answer = response.parsed_output
+    answer = _expand_recall_citations(answer, question, chunks)
+    return answer, response.usage
 
 
 def _normalize(text: str) -> str:
     """Collapses spaces and line breaks, so a layout difference doesn't fail a correct quote."""
     return " ".join(text.split())
+
+
+def _expand_recall_citations(answer: Answer, question: str, chunks: list[Chunk]) -> Answer:
+    """Keep exact citations for recall questions broad enough to preserve the notice context."""
+    reference = re.search(r"\bRC-\d{4}-\d+\b", question, flags=re.IGNORECASE)
+    if not reference:
+        return answer
+
+    reference_id = reference.group(0).casefold()
+    chunks_by_id = {chunk.id: chunk for chunk in chunks}
+    expanded = []
+    seen = set()
+    for citation in answer.citations:
+        chunk = chunks_by_id.get(citation.chunk_id)
+        if chunk is None:
+            key = (citation.chunk_id, _normalize(citation.quote))
+            if key not in seen:
+                expanded.append(citation)
+                seen.add(key)
+            continue
+
+        source = _normalize(chunk.text)
+        quote = _normalize(citation.quote)
+        if reference_id in source.casefold() and quote and quote in source:
+            citation = Citation(chunk_id=citation.chunk_id, quote=source)
+        else:
+            pass
+        key = (citation.chunk_id, _normalize(citation.quote))
+        if key not in seen:
+            expanded.append(citation)
+            seen.add(key)
+
+    answer.citations = expanded
+    return answer
 
 
 def verify_citations(answer: Answer, chunks: list[Chunk]) -> list[Citation]:
